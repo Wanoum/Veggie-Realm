@@ -6160,8 +6160,10 @@
 
     let authorName = null;
     if (r.user_id) {
-      const { data: authorProfile } = await sb.from('profiles').select('display_name').eq('id', r.user_id).maybeSingle();
-      if (authorProfile) authorName = authorProfile.display_name || null;
+      // Les profils ne sont lisibles que par leur propriétaire (l'e-mail s'y
+      // trouve) : une fonction serveur renvoie juste le pseudo de l'auteur.
+      const { data: author, error: authorError } = await sb.rpc('shared_recipe_author', { p_token: token });
+      if (!authorError) authorName = author || null;
     }
 
     const ingredientsHtml = orderIngredientsByAppearance(r).map(ing => `
