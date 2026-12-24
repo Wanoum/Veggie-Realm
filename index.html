@@ -5021,6 +5021,8 @@
       const list = mealPlan[row.recipe_id] = mealPlan[row.recipe_id] || [];
       list.push({ id: row.id, variantLabel: row.variant_label || '', servings: row.servings });
     });
+    mealPlanLoaded = true;
+    scheduleCoursesSync();
   }
 
   // Recettes partagées (enregistrées via un lien de partage, pas possédées) :
@@ -5071,6 +5073,7 @@
     if (error) { console.error(error); lastMealPlanError = error.message || error.details || error.hint || JSON.stringify(error); return false; }
     const list = (mealPlan[recipeId] = (mealPlan[recipeId] || []).filter(o => (o.variantLabel || '') !== (variantLabel || '')));
     list.push({ id: data.id, variantLabel: data.variant_label || '', servings: data.servings });
+    scheduleCoursesSync();
     return true;
   }
 
@@ -5080,6 +5083,7 @@
       mealPlan[recipeId] = mealPlan[recipeId].filter(o => o.id !== occurrenceId);
       if (mealPlan[recipeId].length === 0) delete mealPlan[recipeId];
     });
+    scheduleCoursesSync();
   }
 
   // Toujours "personne(s)" ici, même pour une recette à la pièce : la
@@ -5690,6 +5694,7 @@
     try { return JSON.parse(localStorage.getItem(COURSES_CHECKED_KEY)) || {}; } catch { return {}; }
   }
   function saveCheckedCourses(state) {
+    queueCoursesChanges('checked', loadCheckedCourses(), state);
     try { localStorage.setItem(COURSES_CHECKED_KEY, JSON.stringify(state)); } catch { /* ignoré */ }
   }
 
@@ -5700,10 +5705,130 @@
     try { return JSON.parse(localStorage.getItem(COURSES_QTY_OVERRIDE_KEY)) || {}; } catch { return {}; }
   }
   function saveQtyOverrides(state) {
+    queueCoursesChanges('qty', loadQtyOverrides(), state);
     try { localStorage.setItem(COURSES_QTY_OVERRIDE_KEY, JSON.stringify(state)); } catch { /* ignoré */ }
   }
 
-  function renderCoursesList() {
+  // ---- Liste de courses dans la base commune ----
+  // Orbite affiche les mêmes courses. Deux documents par compte, dans la table
+  // d'Orbite (chacun n'y lit que les siens) : la liste, écrite par Blou Mint
+  // seule, et l'état (articles cochés, quantités corrigées), modifié des deux
+  // côtés article par article. localStorage reste la copie de travail :
+  // les changements faits hors ligne attendent dans COURSES_PENDING_KEY.
+  const COURSES_PENDING_KEY = 'veggieRealm.coursesPending';
+  const COURSES_LIST_PATH = 'blou/courses/liste';
+  const COURSES_STATE_PATH = 'blou/courses/etat';
+  let mealPlanLoaded = false;
+  let savedRecipesLoaded = false;
+  let coursesSyncTimer = null;
+  let coursesSyncing = false;
+  let coursesSyncAgain = false;
+  let coursesListSent = null;
+
+  // Tant que tout n'est pas chargé, la liste calculée est incomplète : ni
+  // envoi, ni nettoyage des articles cochés.
+  function coursesDataReady() {
+    return recipesLoaded && mealPlanLoaded && savedRecipesLoaded;
+  }
+  function resetCoursesSync() {
+    clearTimeout(coursesSyncTimer);
+    mealPlanLoaded = savedRecipesLoaded = recipesLoaded = false;
+    coursesListSent = null;
+    [COURSES_PENDING_KEY, COURSES_CHECKED_KEY, COURSES_QTY_OVERRIDE_KEY].forEach(k => {
+      try { localStorage.removeItem(k); } catch { /* ignoré */ }
+    });
+  }
+  function loadCoursesPending() {
+    try { return JSON.parse(localStorage.getItem(COURSES_PENDING_KEY)) || []; } catch { return []; }
+  }
+  function queueCoursesChanges(field, before, after) {
+    const changes = [];
+    new Set([...Object.keys(before), ...Object.keys(after)]).forEach(key => {
+      if (before[key] !== after[key]) changes.push({ id: `${Date.now()}-${Math.random()}`, field, key, value: after[key] ?? null });
+    });
+    if (!changes.length) return;
+    try { localStorage.setItem(COURSES_PENDING_KEY, JSON.stringify([...loadCoursesPending(), ...changes])); } catch { /* ignoré */ }
+    scheduleCoursesSync();
+  }
+  function scheduleCoursesSync() {
+    clearTimeout(coursesSyncTimer);
+    coursesSyncTimer = setTimeout(syncCourses, 400);
+  }
+
+  // Relit puis écrit seulement si personne n'a écrit entre-temps, sinon recommence.
+  async function updateCoursesState(userId, change) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data: row, error } = await sb.from('orbite_docs').select('data, updated_at').eq('user_id', userId).eq('path', COURSES_STATE_PATH).maybeSingle();
+      if (error) throw error;
+      const state = { checked: { ...row?.data?.checked }, qty: { ...row?.data?.qty } };
+      if (!change(state, !!row)) return row ? state : null;
+      const values = { data: state, updated_at: new Date().toISOString() };
+      const { data: written, error: writeError } = row
+        ? await sb.from('orbite_docs').update(values).eq('user_id', userId).eq('path', COURSES_STATE_PATH).eq('updated_at', row.updated_at).select('path')
+        : await sb.from('orbite_docs').insert({ user_id: userId, path: COURSES_STATE_PATH, ...values }).select('path');
+      if (writeError && writeError.code !== '23505') throw writeError;
+      if (written?.length) return state;
+    }
+    throw new Error('courses : trop de modifications en même temps');
+  }
+
+  async function syncCourses() {
+    if (!currentUser || !coursesDataReady()) return;
+    if (coursesSyncing) { coursesSyncAgain = true; return; }
+    coursesSyncing = true;
+    const userId = currentUser.id;
+    try {
+      const pending = loadCoursesPending();
+      const state = await updateCoursesState(userId, (st, exists) => {
+        // Première fois : ce qui est déjà coché sur cet appareil est envoyé.
+        const local = { checked: loadCheckedCourses(), qty: loadQtyOverrides() };
+        if (!exists) {
+          Object.assign(st, local);
+          return Object.keys(local.checked).length + Object.keys(local.qty).length > 0;
+        }
+        pending.forEach(c => { if (c.value === null) delete st[c.field][c.key]; else st[c.field][c.key] = c.value; });
+        return pending.length > 0;
+      });
+      if (currentUser?.id !== userId) return;
+      const sent = new Set(pending.map(c => c.id));
+      const rest = loadCoursesPending().filter(c => !sent.has(c.id));
+      localStorage.setItem(COURSES_PENDING_KEY, JSON.stringify(rest));
+      if (state) {
+        // Ce qui a changé ici pendant l'échange l'emporte, et partira au tour suivant.
+        rest.forEach(c => { if (c.value === null) delete state[c.field][c.key]; else state[c.field][c.key] = c.value; });
+        const same = (a, b) => Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => a[k] === b[k]);
+        if (!same(state.checked, loadCheckedCourses()) || !same(state.qty, loadQtyOverrides())) {
+          localStorage.setItem(COURSES_CHECKED_KEY, JSON.stringify(state.checked));
+          localStorage.setItem(COURSES_QTY_OVERRIDE_KEY, JSON.stringify(state.qty));
+          if (document.getElementById('planningView').style.display !== 'none') renderCoursesList();
+        }
+      }
+
+      const items = Object.entries(aggregateCourses().aggregated).map(([key, item]) => ({
+        key, name: item.displayName, rayon: item.rayon,
+        qty: Object.values(item.units).map(u => (u.quantity == null ? u.label : `${formatQuantityFr(u.quantity)} ${u.label}`).trim()).filter(Boolean).join(' + ')
+      })).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+      const list = JSON.stringify(items);
+      if (list !== coursesListSent) {
+        const { error } = await sb.from('orbite_docs').upsert({ user_id: userId, path: COURSES_LIST_PATH, data: { items }, updated_at: new Date().toISOString() }, { onConflict: 'user_id,path' });
+        if (error) throw error;
+        coursesListSent = list;
+      }
+    } catch (e) {
+      console.error('syncCourses', e); // hors ligne : réessayé au prochain changement ou retour dans l'app
+    } finally {
+      coursesSyncing = false;
+      if (coursesSyncAgain) { coursesSyncAgain = false; scheduleCoursesSync(); }
+    }
+  }
+  // Liste ouverte pendant qu'on coche dans Orbite sur un autre appareil.
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && document.getElementById('planningView').style.display === 'block') syncCourses();
+  }, 10000);
+
+  // Tous les ingrédients du planning, additionnés : sert à l'écran Liste et à
+  // l'envoi de la liste à Orbite (voir syncCourses).
+  function aggregateCourses() {
     const aggregated = {}; // key: normalized name -> { displayName, rayon, units: { unitKey: { label, quantity } } }
     let hasAnySelection = false;
 
@@ -5734,7 +5859,11 @@
         });
       });
     });
+    return { aggregated, hasAnySelection };
+  }
 
+  function renderCoursesList() {
+    const { aggregated, hasAnySelection } = aggregateCourses();
     const listEl = document.getElementById('coursesList');
     if (!hasAnySelection) {
       listEl.innerHTML = `
@@ -5751,12 +5880,12 @@
     const overrides = loadQtyOverrides();
     const currentKeys = new Set(Object.keys(aggregated));
     let checkedChanged = false;
-    Object.keys(checked).forEach(k => {
+    if (coursesDataReady()) Object.keys(checked).forEach(k => {
       if (!currentKeys.has(k)) { delete checked[k]; checkedChanged = true; }
     });
     if (checkedChanged) saveCheckedCourses(checked);
     let overridesChanged = false;
-    Object.keys(overrides).forEach(k => {
+    if (coursesDataReady()) Object.keys(overrides).forEach(k => {
       if (!currentKeys.has(k)) { delete overrides[k]; overridesChanged = true; }
     });
     if (overridesChanged) saveQtyOverrides(overrides);
@@ -5942,8 +6071,8 @@
   // quantité, sans toucher au planning.
   async function resetCoursesQuantities() {
     if (!(await showConfirmDialog({ message: t('confirm_reset_list'), confirmLabel: t('btn_reset'), confirmIcon: 'history-outline' }))) return;
-    try { localStorage.removeItem(COURSES_CHECKED_KEY); } catch { /* ignoré */ }
-    try { localStorage.removeItem(COURSES_QTY_OVERRIDE_KEY); } catch { /* ignoré */ }
+    saveCheckedCourses({});
+    saveQtyOverrides({});
     renderCoursesList();
     showToast(t('toast_list_reset'));
   }
@@ -5955,8 +6084,9 @@
     if (!(await showConfirmDialog({ message: t('confirm_reset_planning'), confirmLabel: t('btn_reset'), confirmIcon: 'history-outline' }))) return;
     await sb.from('meal_plan').delete().neq('recipe_id', '00000000-0000-0000-0000-000000000000');
     mealPlan = {};
-    try { localStorage.removeItem(COURSES_CHECKED_KEY); } catch { /* ignoré */ }
-    try { localStorage.removeItem(COURSES_QTY_OVERRIDE_KEY); } catch { /* ignoré */ }
+    scheduleCoursesSync();
+    saveCheckedCourses({});
+    saveQtyOverrides({});
     renderPlanningRecipes();
     showToast(t('toast_planning_reset'));
   }
@@ -6195,6 +6325,7 @@
   sb.auth.onAuthStateChange((event, session) => {
     const wasLoggedIn = !!currentUser;
     currentUser = session ? session.user : null;
+    if (wasLoggedIn && !currentUser) resetCoursesSync();
     if (event === 'PASSWORD_RECOVERY') {
       showResetPasswordView();
       return;
@@ -6382,6 +6513,8 @@
       .order('saved_at', { ascending: false });
     if (error) { console.error(error); return; }
     savedRecipes = (data || []).filter(row => row.recipe);
+    savedRecipesLoaded = true;
+    scheduleCoursesSync();
     // "Recettes partagées" vit comme chip dans #tagFilters (voir
     // renderTagFilters) — on relance juste ce rendu pour qu'elle
     // apparaisse/disparaisse une fois savedRecipes chargé (son nombre
