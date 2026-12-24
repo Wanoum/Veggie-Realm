@@ -578,15 +578,85 @@
   <button type="button" class="toast-action" id="toastAction"></button>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.js"></script>
 <script>
   const SUPABASE_URL = "https://bhsftmcluaqztkfnwobx.supabase.co";
   const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJoc2Z0bWNsdWFxenRrZm53b2J4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODkyMTE1ODgsImV4cCI6MjEwNDc4NzU4OH0.ovrCW7IRhkH8tfMYyExNp6zKt60EJMpJLcehlastIAI";
+  // ---- Connexion transmise par Orbite ----
+  // Affichée dans Orbite (iframe), Blou Mint lui demande qui est connecté au
+  // lieu de réafficher l'écran de connexion. Orbite n'envoie qu'un accès de
+  // courte durée, redemandé avant expiration ; rien n'est gardé ici. Seules
+  // les adresses ci-dessous sont acceptées. Ouverte seule (?solo ou hors
+  // iframe), l'app garde sa connexion habituelle.
+  const ORBITE_ORIGINS = ['https://orbite-app-five.vercel.app'];
+  const orbiteOrigin = (() => {
+    if (window.parent === window || new URLSearchParams(location.search).has('solo')) return null;
+    let origin = location.ancestorOrigins && location.ancestorOrigins[0];
+    if (!origin) { try { origin = new URL(document.referrer).origin; } catch { origin = ''; } }
+    return ORBITE_ORIGINS.includes(origin) ? origin : null;
+  })();
+  let orbiteSession = null;
+  let orbiteAsking = null;
+  function askOrbite() {
+    return orbiteAsking || (orbiteAsking = new Promise(resolve => {
+      const done = session => {
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        orbiteAsking = null;
+        resolve(session);
+      };
+      const onMessage = e => {
+        if (e.source !== window.parent || e.origin !== orbiteOrigin || !e.data) return;
+        if (e.data.type === 'orbite:none') done(null);
+        if (e.data.type === 'orbite:session') done(e.data.base === SUPABASE_URL ? e.data : null);
+      };
+      const timer = setTimeout(() => done(null), 5000);
+      window.addEventListener('message', onMessage);
+      window.parent.postMessage({ type: 'orbite:hello' }, orbiteOrigin);
+    }));
+  }
+  async function getOrbiteSession() {
+    if (!orbiteSession || orbiteSession.expires_at * 1000 - Date.now() < 60000) {
+      // Pas de réponse (réseau coupé un instant) : on garde l'accès en cours
+      // tant qu'il est encore valable, plutôt que de déconnecter.
+      const fresh = await askOrbite();
+      if (fresh) orbiteSession = fresh;
+      else if (orbiteSession && orbiteSession.expires_at * 1000 <= Date.now()) orbiteSession = null;
+    }
+    return orbiteSession;
+  }
+
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
     global: {
       fetch: (url, options = {}) => fetch(url, { ...options, cache: 'no-store' })
-    }
+    },
+    ...(orbiteOrigin ? { accessToken: async () => (await getOrbiteSession())?.access_token ?? null } : {})
   });
+  if (orbiteOrigin) {
+    // Avec accessToken, supabase-js désactive sb.auth : on fournit le peu dont
+    // l'app a besoin. Le mot de passe et la déconnexion se gèrent dans Orbite.
+    const inOrbite = async () => ({ data: {}, error: { message: t('managed_in_orbite') } });
+    sb.auth = {
+      getSession: async () => ({ data: { session: await getOrbiteSession() }, error: null }),
+      onAuthStateChange: callback => {
+        getOrbiteSession().then(session => {
+          if (session) { callback('INITIAL_SESSION', session); return; }
+          // Orbite n'est pas connectée à la même base : écran de connexion habituel.
+          const url = new URL(location.href);
+          url.searchParams.set('solo', '1');
+          location.replace(url);
+        });
+        return { data: { subscription: { unsubscribe() {} } } };
+      },
+      updateUser: inOrbite, signOut: inOrbite, signUp: inOrbite,
+      signInWithPassword: inOrbite, resetPasswordForEmail: inOrbite
+    };
+    document.querySelector(`[onclick="openAccountEdit('password')"]`).style.display = 'none';
+    document.getElementById('logoutBtn').style.display = 'none';
+  }
+
+  // Même règle que la base commune (Supabase → Authentication → Email) et Orbite.
+  const isStrongPassword = p => p.length >= 12 && /[a-z]/.test(p) && /[A-Z]/.test(p) && /[0-9]/.test(p) && /[^A-Za-z0-9\s]/.test(p);
 
   // ---- Langue (fr/en) ----
   // Ne traduit que l'interface de l'app (boutons, titres d'écran, messages) —
@@ -692,7 +762,8 @@
       feedback_placeholder: 'Dis-nous ce que tu penses, ce qui ne marche pas, ce qui te manque…',
       error_pseudo_empty: 'Le pseudo ne peut pas être vide.',
       error_password_empty: 'Entre un nouveau mot de passe.',
-      error_password_short: 'Le mot de passe doit faire au moins 6 caractères.',
+      error_password_short: 'Au moins 12 caractères, avec une minuscule, une majuscule, un chiffre et un symbole.',
+      managed_in_orbite: 'Ce réglage se change dans Orbite.',
       error_feedback_empty: "Écris un message avant d'envoyer.",
       error_save_prefix: "Erreur lors de l'enregistrement : ",
       error_title_required: 'Le titre est obligatoire.',
@@ -829,7 +900,8 @@
       feedback_placeholder: "Tell us what you think, what's not working, what's missing…",
       error_pseudo_empty: 'Username cannot be empty.',
       error_password_empty: 'Enter a new password.',
-      error_password_short: 'The password must be at least 6 characters.',
+      error_password_short: 'At least 12 characters, with a lowercase letter, an uppercase letter, a number and a symbol.',
+      managed_in_orbite: 'Change this in Orbite.',
       error_feedback_empty: 'Write a message before sending.',
       error_save_prefix: 'Error while saving: ',
       error_title_required: 'The title is required.',
@@ -3053,7 +3125,7 @@
     } else if (field === 'password') {
       const newPassword = document.getElementById('accountEdit_password').value;
       if (!newPassword) { errEl.textContent = t('error_password_empty'); return; }
-      if (newPassword.length < 6) { errEl.textContent = t('error_password_short'); return; }
+      if (!isStrongPassword(newPassword)) { errEl.textContent = t('error_password_short'); return; }
       const { error } = await sb.auth.updateUser({ password: newPassword });
       if (error) { errEl.textContent = error.message; return; }
     } else if (field === 'default_servings') {
@@ -5961,7 +6033,7 @@
     errEl.style.color = 'var(--text-icon-error)';
     errEl.textContent = '';
 
-    if (!newPassword || newPassword.length < 6) {
+    if (!isStrongPassword(newPassword)) {
       errEl.textContent = t('error_password_short');
       return;
     }
@@ -6076,6 +6148,12 @@
 
     if (!email || !password) {
       errEl.textContent = t('error_email_password_required');
+      return;
+    }
+
+    // À l'inscription seulement : un ancien mot de passe plus court permet toujours de se connecter.
+    if (authMode === 'signup' && !isStrongPassword(password)) {
+      errEl.textContent = t('error_password_short');
       return;
     }
 
