@@ -192,9 +192,8 @@
 </div>
 
 <div id="formView" class="page-fullbleed" style="display:none;padding-bottom:110px;">
-  <!-- Bouton de fermeture : étape 1 n'a aucun autre moyen de quitter le
-       parcours (pas de "précédent" avant la première étape, edge-swipe-back
-       volontairement désactivé ici, voir setupEdgeSwipeBack) — sans lui,
+  <!-- Bouton de fermeture : étape 1 n'a aucun autre bouton pour quitter le
+       parcours (pas de "précédent" avant la première étape) — sans lui,
        une recette en cours ne peut pas être abandonnée. Visible à toutes
        les étapes pour rester prévisible, pas seulement la 1ʳᵉ. -->
   <button type="button" id="wizardCloseBtn" class="settings-pill-btn nav-settings-btn" onclick="closeWizard()" data-i18n-aria-label="wizard_close"><svg class="icon-svg icon"><use href="#icon-close-outline"/></svg></button>
@@ -3440,10 +3439,9 @@
       { id: 'accountEditView', back: () => closeAccountEdit(), reveal: 'accountView' },
       { id: 'styleGuideView', back: () => closeStyleGuide(), reveal: 'accountView' },
       { id: 'accountView', back: () => goBackFromAccount() },
-      // cond : wizardGoBack() ne fait rien à l'étape 1 (pas d'étape avant) —
-      // sans ce garde-fou, le geste ferait glisser le formulaire puis le
-      // ferait réapparaître d'un coup, faute d'action réelle à son issue.
-      { id: 'formView', back: () => wizardGoBack(), cond: () => wizardStep > 1 },
+      // Étape 1 : pas d'étape avant, le geste ferme donc le parcours, comme
+      // la croix (wizardGoBack() n'y ferait rien).
+      { id: 'formView', back: () => wizardStep > 1 ? wizardGoBack() : closeWizard() },
     ];
 
     const scrimEl = document.getElementById('edgeSwipeScrim');
@@ -3640,6 +3638,26 @@
       });
       setTimeout(() => { endLiveDrag(false); config.back(); }, ANIMATION_MS);
     };
+  })();
+
+  // ---- Retour à Orbite par le même geste ----
+  // Dans Orbite (iframe), l'app dit quand elle affiche une de ses pages
+  // principales : il n'y a alors rien derrière ici, et c'est Orbite qui prend
+  // le geste de bord pour revenir à son accueil. Partout ailleurs (sous-page,
+  // mode cuisine, bottom sheet ouvert), elle le laisse à l'app.
+  (function tellOrbitePage() {
+    if (!orbiteOrigin) return;
+    const subPages = [...EDGE_SWIPE_PAGE_IDS, 'accountView', 'cookingModeView', 'resetPasswordView'].map(id => document.getElementById(id));
+    let last = null;
+    function tell() {
+      const root = subPages.every(el => el.style.display === 'none') && document.body.style.position !== 'fixed';
+      if (root === last) return;
+      last = root;
+      window.parent.postMessage({ type: 'orbite:page', root }, orbiteOrigin);
+    }
+    const observer = new MutationObserver(tell);
+    [...subPages, document.body].forEach(el => observer.observe(el, { attributes: true, attributeFilter: ['style'] }));
+    tell();
   })();
 
   // Rafraîchit les données au retour au premier plan. Nécessaire notamment
